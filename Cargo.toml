@@ -1,0 +1,30 @@
+[package]
+name = "gmod-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP server embedded in Garry's Mod that exposes the Lua state to AI agents"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+client = []
+
+[dependencies]
+gmod = { version = "17.0.3", default-features = false }
+rmcp = { version = "3.12.1", features = ["transport-streamable-http-server"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "rt"] }
+tokio-util = "0.7"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+getrandom = "0.3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

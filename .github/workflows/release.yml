@@ -1,0 +1,54 @@
+# ==========================================================================================================
+# Build Garry's Mod modules and publish tag-only releases without release notes
+# ==========================================================================================================
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            args: ""
+            artifact: server-win64
+          - os: windows-latest
+            args: "-Client"
+            artifact: client-win64
+          - os: ubuntu-latest
+            args: "-Linux"
+            artifact: server-linux64
+          - os: ubuntu-latest
+            args: "-Linux -Client"
+            artifact: client-linux64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Build module
+        shell: pwsh
+        run: ./build.ps1 ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release
+      - name: Publish without description
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --title "$GITHUB_REF_NAME" --notes ""
