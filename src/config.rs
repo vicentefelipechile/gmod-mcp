@@ -27,7 +27,7 @@ pub unsafe fn load(lua: State) -> Result<Config, String> {
     let port_name = format!("{PREFIX}_port");
     let token_name = format!("{PREFIX}_token");
     let hosts_name = format!("{PREFIX}_hosts");
-    ensure_cvar(lua, &enabled_name, "1");
+    ensure_cvar(lua, &enabled_name, "0");
     ensure_cvar(lua, &bind_name, "127.0.0.1");
     ensure_cvar(lua, &port_name, &DEFAULT_PORT.to_string());
     ensure_cvar(lua, &token_name, "");
@@ -35,7 +35,7 @@ pub unsafe fn load(lua: State) -> Result<Config, String> {
 
     let enabled = get_cvar_string(lua, &enabled_name)
         .map(|v| v.trim() != "0")
-        .unwrap_or(true);
+        .unwrap_or(false);
     let bind = get_cvar_string(lua, &bind_name)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())

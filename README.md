@@ -36,7 +36,7 @@ probar el cliente conectado a un servidor dedicado local, instala también
 `lua/autorun/client/gmod_mcp.lua` y `lua/gmod_mcp/client.lua` en ese servidor:
 Garry's Mod envía el autorun al conectarse y el servidor registra el helper
 mediante `AddCSLuaFile`. El DLL `gmcl_` sigue instalándose solo en el juego.
-La consola de cada proceso muestra su URL y token al arrancar.
+Al activar el MCP, la consola de cada proceso muestra su URL y token al arrancar.
 
 ## Configuración
 
@@ -44,13 +44,16 @@ ConVars del servidor:
 
 | ConVar | Default | Descripción |
 | --- | --- | --- |
-| `gmod_mcp_enabled` | `1` | Activación. |
+| `gmod_mcp_enabled` | `0` | Activación. |
 | `gmod_mcp_bind` | `127.0.0.1` | Dirección de escucha. |
 | `gmod_mcp_port` | `8765` | Puerto HTTP. |
 | `gmod_mcp_token` | generado | Token Bearer obligatorio. |
 | `gmod_mcp_hosts` | vacío | Hosts adicionales admitidos, separados por comas. |
 
-El cliente usa `gmod_mcp_client_` como prefijo y el puerto **8766**.
+El cliente usa `gmod_mcp_client_` como prefijo y el puerto **8766**. Ambos MCP
+están desactivados por defecto: establece `gmod_mcp_enabled "1"` en el servidor
+y/o `gmod_mcp_client_enabled "1"` en el cliente para activarlos. Las ConVars
+archivadas conservan su valor anterior.
 
 El token persiste en `garrysmod/data/gmod_mcp/server_token.txt` o
 `client_token.txt`. Una ConVar con valor prevalece sobre el archivo. Si no se puede
@@ -67,6 +70,7 @@ Ejemplo para `opencode.json`:
   "mcp": {
     "gmod-server": {
       "type": "remote",
+      "enabled": false,
       "url": "http://127.0.0.1:8765/mcp",
       "headers": {
         "Authorization": "Bearer TU_TOKEN"
@@ -74,6 +78,7 @@ Ejemplo para `opencode.json`:
     },
     "gmod-client": {
       "type": "remote",
+      "enabled": false,
       "url": "http://127.0.0.1:8766/mcp",
       "headers": {
         "Authorization": "Bearer TOKEN_DEL_CLIENTE"
@@ -82,6 +87,8 @@ Ejemplo para `opencode.json`:
   }
 }
 ```
+
+Pon `enabled` en `true` para cada conexión que quieras usar.
 
 Cualquier cliente MCP con Streamable HTTP y cabeceras personalizadas sirve.
 
