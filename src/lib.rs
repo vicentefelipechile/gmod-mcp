@@ -3,6 +3,8 @@ mod config;
 mod http;
 mod lua;
 mod mcp;
+#[cfg(feature = "client")]
+mod os_guard;
 
 use gmod::lua::State;
 

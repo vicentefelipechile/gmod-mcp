@@ -247,7 +247,7 @@ mod tests {
         assert!(text.contains("lua_eval"), "{text}");
         assert!(text.contains("lua_inspect"), "{text}");
         #[cfg(feature = "client")]
-        for tool in ["screenshot", "ui_tree", "ui_click", "ui_type", "ui_key", "player_input", "movement_start", "movement_stop", "look", "client_state"] {
+        for tool in ["screenshot", "ui_tree", "ui_click", "ui_type", "ui_key", "os_mouse_move", "os_mouse_click", "os_mouse_drag", "os_key", "os_key_down", "os_key_up", "os_type", "os_input_status", "player_input", "movement_start", "movement_stop", "look", "client_state"] {
             assert!(text.contains(tool), "missing {tool}: {text}");
         }
 

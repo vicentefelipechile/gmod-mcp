@@ -9,6 +9,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 #[cfg(feature = "client")]
 use std::time::{Duration, Instant};
+#[cfg(feature = "client")]
+use enigo::{Button, Coordinate, Direction, Key, Keyboard, Mouse};
+#[cfg(feature = "client")]
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone)]
 pub struct GmodMcp {
@@ -120,6 +124,32 @@ pub struct MoveParams {
 pub struct LookParams {
     pub pitch: f64,
     pub yaw: f64,
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OsMouseParams {
+    pub x: i32,
+    pub y: i32,
+    #[serde(default = "default_button")]
+    pub button: String,
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OsMouseDragParams {
+    pub from_x: i32,
+    pub from_y: i32,
+    pub to_x: i32,
+    pub to_y: i32,
+    #[serde(default = "default_button")]
+    pub button: String,
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OsKeyParams {
+    pub key: String,
 }
 
 #[cfg(feature = "client")]
@@ -252,6 +282,102 @@ impl GmodMcp {
         run(client_call("key", vec![json!(p.key)])).await
     }
 
+    #[tool(description = "Move the real OS cursor to absolute screen coordinates (not game coordinates). Moves the user's actual mouse.")]
+    async fn os_mouse_move(&self, Parameters(p): Parameters<OsMouseParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        os_result(
+            os_run(|e| e.move_mouse(p.x, p.y, Coordinate::Abs)),
+            json!({ "x": p.x, "y": p.y }),
+        )
+    }
+
+    #[tool(description = "Move the real OS cursor and click (left/right/middle). Real OS events reach the game window like physical input; requires the game window focused, otherwise the click hits the foreground window.")]
+    async fn os_mouse_click(&self, Parameters(p): Parameters<OsMouseParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let button = match parse_button(&p.button) {
+            Ok(button) => button,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        os_result(
+            os_run(|e| {
+                e.move_mouse(p.x, p.y, Coordinate::Abs)?;
+                e.button(button, Direction::Click)
+            }),
+            json!({ "x": p.x, "y": p.y, "button": p.button }),
+        )
+    }
+
+    #[tool(description = "Drag with the real OS mouse: press at (from_x, from_y), move in steps to (to_x, to_y), release. Real drag events for VGUI drag & drop and spawnmenu; requires the game window focused.")]
+    async fn os_mouse_drag(&self, Parameters(p): Parameters<OsMouseDragParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let button = match parse_button(&p.button) {
+            Ok(button) => button,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        os_result(
+            os_run(|e| {
+                e.move_mouse(p.from_x, p.from_y, Coordinate::Abs)?;
+                e.button(button, Direction::Press)?;
+                let steps = 20;
+                let mut result = Ok(());
+                for i in 1..=steps {
+                    let x = p.from_x + (p.to_x - p.from_x) * i / steps;
+                    let y = p.from_y + (p.to_y - p.from_y) * i / steps;
+                    result = e.move_mouse(x, y, Coordinate::Abs);
+                    if result.is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                let _ = e.button(button, Direction::Release);
+                result
+            }),
+            json!({ "from_x": p.from_x, "from_y": p.from_y, "to_x": p.to_x, "to_y": p.to_y, "button": p.button }),
+        )
+    }
+
+    #[tool(description = "Press and release a real OS key by name ('a', 'enter', 'escape', 'tab', 'space', 'f5', 'up', 'ctrl'). Real key events for the focused window; requires the game window focused.")]
+    async fn os_key(&self, Parameters(p): Parameters<OsKeyParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let key = match parse_key(&p.key) {
+            Ok(key) => key,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        os_result(os_run(|e| e.key(key, Direction::Click)), json!({ "key": p.key }))
+    }
+
+    #[tool(description = "Hold a real OS key down (pair with os_key_up for shortcuts: down 'ctrl', os_key 'c', up 'ctrl'). Requires the game window focused.")]
+    async fn os_key_down(&self, Parameters(p): Parameters<OsKeyParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let key = match parse_key(&p.key) {
+            Ok(key) => key,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        os_result(os_run(|e| e.key(key, Direction::Press)), json!({ "key": p.key }))
+    }
+
+    #[tool(description = "Release a real OS key previously held with os_key_down. Requires the game window focused.")]
+    async fn os_key_up(&self, Parameters(p): Parameters<OsKeyParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let key = match parse_key(&p.key) {
+            Ok(key) => key,
+            Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        };
+        os_result(os_run(|e| e.key(key, Direction::Release)), json!({ "key": p.key }))
+    }
+
+    #[tool(description = "Type text with the real OS keyboard into the focused window (layout-independent). Requires the game window focused.")]
+    async fn os_type(&self, Parameters(p): Parameters<TextParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        os_result(os_run(|e| e.text(&p.text)), json!({ "text": p.text }))
+    }
+
+    #[tool(description = "Report whether real OS input is currently blocked by the user. The user toggles the block with the physical Alt+F10 shortcut (Windows only); while blocked, an overlay shows the state and every os_* tool is rejected.")]
+    async fn os_input_status(&self) -> Result<CallToolResult, rmcp::ErrorData> {
+        crate::os_guard::ensure_started();
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            json!({
+                "blocked": crate::os_guard::blocked(),
+                "shortcut": "Alt+F10",
+                "platform": if cfg!(target_os = "windows") { "windows" } else { "unsupported" },
+            })
+            .to_string(),
+        )]))
+    }
+
     #[tool(description = "Hold gameplay inputs (attack, attack2, use, reload, duck, jump, sprint, walk) in StartCommand for at most 10 seconds. Automatically releases; movement_stop cancels them.")]
     async fn player_input(&self, Parameters(p): Parameters<InputParams>) -> Result<CallToolResult, rmcp::ErrorData> {
         if !p.seconds.is_finite() {
@@ -343,6 +469,92 @@ fn screenshot_content(mut image: String) -> ContentBlock {
 }
 
 #[cfg(feature = "client")]
+static ENIGO: OnceLock<Option<Mutex<enigo::Enigo>>> = OnceLock::new();
+
+#[cfg(feature = "client")]
+fn os_run(f: impl FnOnce(&mut enigo::Enigo) -> Result<(), enigo::InputError>) -> Result<(), String> {
+    crate::os_guard::ensure_started();
+    if crate::os_guard::blocked() {
+        return Err("entrada del SO bloqueada por el usuario; pulsa Alt+F10 para desbloquear".into());
+    }
+    let instance = ENIGO.get_or_init(|| {
+        enigo::Enigo::new(&enigo::Settings::default()).ok().map(Mutex::new)
+    });
+    let mut enigo = instance
+        .as_ref()
+        .ok_or_else(|| "enigo: no se pudo inicializar la entrada del sistema operativo".to_string())?
+        .lock()
+        .map_err(|_| "enigo: mutex envenenado".to_string())?;
+    f(&mut enigo).map_err(|err| err.to_string())
+}
+
+#[cfg(feature = "client")]
+fn os_result(result: Result<(), String>, ok: Value) -> Result<CallToolResult, rmcp::ErrorData> {
+    match result {
+        Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(ok.to_string())])),
+        Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+    }
+}
+
+#[cfg(feature = "client")]
+fn parse_button(name: &str) -> Result<Button, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "left" => Ok(Button::Left),
+        "right" => Ok(Button::Right),
+        "middle" => Ok(Button::Middle),
+        other => Err(format!("unknown mouse button '{other}'; usa left, right o middle")),
+    }
+}
+
+#[cfg(feature = "client")]
+fn parse_key(name: &str) -> Result<Key, String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let named = match lower.as_str() {
+        "enter" | "return" => Some(Key::Return),
+        "escape" | "esc" => Some(Key::Escape),
+        "tab" => Some(Key::Tab),
+        "backspace" => Some(Key::Backspace),
+        "space" => Some(Key::Space),
+        "delete" | "del" => Some(Key::Delete),
+        "home" => Some(Key::Home),
+        "end" => Some(Key::End),
+        "pageup" => Some(Key::PageUp),
+        "pagedown" => Some(Key::PageDown),
+        "insert" => Some(Key::Insert),
+        "up" => Some(Key::UpArrow),
+        "down" => Some(Key::DownArrow),
+        "left" => Some(Key::LeftArrow),
+        "right" => Some(Key::RightArrow),
+        "ctrl" | "control" => Some(Key::Control),
+        "alt" => Some(Key::Alt),
+        "shift" => Some(Key::Shift),
+        "meta" | "win" | "command" | "super" => Some(Key::Meta),
+        "capslock" => Some(Key::CapsLock),
+        "f1" => Some(Key::F1),
+        "f2" => Some(Key::F2),
+        "f3" => Some(Key::F3),
+        "f4" => Some(Key::F4),
+        "f5" => Some(Key::F5),
+        "f6" => Some(Key::F6),
+        "f7" => Some(Key::F7),
+        "f8" => Some(Key::F8),
+        "f9" => Some(Key::F9),
+        "f10" => Some(Key::F10),
+        "f11" => Some(Key::F11),
+        "f12" => Some(Key::F12),
+        _ => None,
+    };
+    if let Some(key) = named {
+        return Ok(key);
+    }
+    let mut chars = name.trim().chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(Key::Unicode(c)),
+        _ => Err(format!("unknown key '{name}'; usa una tecla nombrada, un carácter o f1-f12")),
+    }
+}
+
+#[cfg(feature = "client")]
 fn client_call(action: &str, args: Vec<Value>) -> Request {
     Request::Call { path: format!("gmod_mcp_client.{action}"), args, max_results: 1 }
 }
@@ -358,12 +570,25 @@ async fn run(request: Request) -> Result<CallToolResult, rmcp::ErrorData> {
     router = self.tool_router,
     name = "gmod-mcp",
     version = "0.1.0",
-    instructions = "Acceso directo al estado Lua de Garry's Mod en el proceso actual (servidor o cliente). Para probar addons en el cliente usa screenshot, ui_tree, ui_click, ui_type, ui_key, player_input, movement_start, movement_stop, look y client_state. Las funciones y objetos opacos se devuelven como $ref; para llamar a un método pasa el objeto como primer argumento. lua_eval puede congelar el juego: evita bucles infinitos y código bloqueante."
+    instructions = "Acceso directo al estado Lua de Garry's Mod en el proceso actual (servidor o cliente). Para probar addons en el cliente usa screenshot, ui_tree, ui_click, ui_type, ui_key, player_input, movement_start, movement_stop, look y client_state. Para entrada real del SO (mueve el cursor y el teclado físicos del usuario; requiere la ventana del juego con foco) usa os_mouse_move, os_mouse_click, os_mouse_drag, os_key, os_key_down, os_key_up y os_type. Las funciones y objetos opacos se devuelven como $ref; para llamar a un método pasa el objeto como primer argumento. lua_eval puede congelar el juego: evita bucles infinitos y código bloqueante."
 )]
 impl ServerHandler for GmodMcp {}
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "client")]
+    #[test]
+    fn parse_os_button_and_key() {
+        assert_eq!(super::parse_button("left").unwrap(), enigo::Button::Left);
+        assert_eq!(super::parse_button("RIGHT").unwrap(), enigo::Button::Right);
+        assert!(super::parse_button("sideways").is_err());
+        assert_eq!(super::parse_key("enter").unwrap(), enigo::Key::Return);
+        assert_eq!(super::parse_key("F5").unwrap(), enigo::Key::F5);
+        assert_eq!(super::parse_key("a").unwrap(), enigo::Key::Unicode('a'));
+        assert_eq!(super::parse_key("A").unwrap(), enigo::Key::Unicode('A'));
+        assert!(super::parse_key("notakey").is_err());
+    }
+
     #[test]
     fn tool_schema_defaults() {
         assert_eq!(super::default_max_results(), 16);
