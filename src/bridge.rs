@@ -15,12 +15,20 @@ const STALLED_AFTER_MS: u64 = 10_000;
 struct Job {
     request: crate::lua::Request,
     reply: oneshot::Sender<Result<Value, String>>,
+    generation: u64,
 }
 
 static QUEUE: OnceLock<Mutex<VecDeque<Job>>> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
 static LAST_PUMP_MS: AtomicU64 = AtomicU64::new(0);
 static PUMP_INSTALLED: AtomicBool = AtomicBool::new(false);
+// Bumped on every Lua state teardown (map change / disconnect) so queued jobs
+// and $refs from the dead state can be told apart from the new one.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
 
 fn queue() -> &'static Mutex<VecDeque<Job>> {
     QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -40,6 +48,10 @@ pub fn mark_installed() {
 
 pub fn mark_removed() {
     PUMP_INSTALLED.store(false, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    // Drop pending jobs: their senders close, so waiters fail fast instead of
+    // hanging until timeout or executing against the next map's Lua state.
+    queue().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub async fn submit(request: crate::lua::Request) -> Result<Value, String> {
@@ -50,13 +62,14 @@ pub async fn submit(request: crate::lua::Request) -> Result<Value, String> {
         return Err("el servidor no responde (Think detenido); petición rechazada".into());
     }
 
+    let generation = generation();
     let (reply, response) = oneshot::channel();
     {
         let mut queue = queue().lock().unwrap_or_else(|e| e.into_inner());
         if queue.len() >= MAX_QUEUE {
             return Err("cola de peticiones Lua llena".into());
         }
-        queue.push_back(Job { request, reply });
+        queue.push_back(Job { request, reply, generation });
     }
 
     match tokio::time::timeout(REQUEST_TIMEOUT, response).await {
@@ -76,7 +89,7 @@ pub unsafe extern "C-unwind" fn pump(lua: State) -> i32 {
             queue.pop_front()
         };
         let Some(job) = job else { break };
-        if job.reply.is_closed() {
+        if job.generation != generation() || job.reply.is_closed() {
             continue;
         }
 
@@ -91,6 +104,28 @@ pub unsafe extern "C-unwind" fn pump(lua: State) -> i32 {
         let _ = job.reply.send(result);
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_drains_queue_and_bumps_generation() {
+        let before = generation();
+        let (reply, mut response) = oneshot::channel();
+        queue().lock().unwrap().push_back(Job {
+            request: crate::lua::Request::Eval { code: "return 1".into() },
+            reply,
+            generation: before,
+        });
+
+        mark_removed();
+
+        assert_eq!(generation(), before + 1);
+        assert!(queue().lock().unwrap().is_empty());
+        assert!(response.try_recv().is_err()); // sender dropped by the drain
+    }
 }
 
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {

@@ -148,6 +148,9 @@ unsafe fn release(lua: State, reference: &str) -> Result<Value, String> {
     let mut store = refs().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = store.by_id.remove(reference) {
         store.by_ptr.remove(&entry.pointer);
+        if entry.generation != crate::bridge::generation() {
+            return Err(stale(entry.generation));
+        }
         lua.dereference(entry.reference);
         Ok(json!({ "released": reference }))
     } else {
@@ -420,6 +423,7 @@ struct RefEntry {
     reference: gmod::lua::LuaReference,
     pointer: usize,
     used: Instant,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -435,16 +439,40 @@ fn refs() -> &'static Mutex<RefStore> {
     REFS.get_or_init(|| Mutex::new(RefStore::default()))
 }
 
+/// Drops every reference without dereferencing: registry IDs belong to the Lua
+/// state being torn down and mean nothing (or collide) in the next one.
+pub fn clear_refs() {
+    let mut store = refs().lock().unwrap_or_else(|e| e.into_inner());
+    store.by_id.clear();
+    store.by_ptr.clear();
+}
+
+fn stale(reference_generation: u64) -> String {
+    format!(
+        "referencia obsoleta de un mapa anterior (generación {reference_generation}); inspecciona el valor otra vez"
+    )
+}
+
 unsafe fn make_ref(lua: State, index: i32, type_name: &str) -> Value {
     let pointer = lua.to_pointer(index) as usize;
     let mut store = refs().lock().unwrap_or_else(|e| e.into_inner());
 
     if pointer != 0 {
         if let Some(id) = store.by_ptr.get(&pointer).cloned() {
-            if let Some(entry) = store.by_id.get_mut(&id) {
-                entry.used = Instant::now();
+            let is_stale = store
+                .by_id
+                .get(&id)
+                .is_none_or(|entry| entry.generation != crate::bridge::generation());
+            if is_stale {
+                // Same heap address, previous Lua state: not the same object.
+                store.by_id.remove(&id);
+                store.by_ptr.remove(&pointer);
+            } else {
+                if let Some(entry) = store.by_id.get_mut(&id) {
+                    entry.used = Instant::now();
+                }
+                return json!({ "$ref": id, "$type": type_name });
             }
-            return json!({ "$ref": id, "$type": type_name });
         }
     }
 
@@ -457,7 +485,9 @@ unsafe fn make_ref(lua: State, index: i32, type_name: &str) -> Value {
         {
             if let Some(entry) = store.by_id.remove(&oldest) {
                 store.by_ptr.remove(&entry.pointer);
-                lua.dereference(entry.reference);
+                if entry.generation == crate::bridge::generation() {
+                    lua.dereference(entry.reference);
+                }
             }
         }
     }
@@ -472,6 +502,7 @@ unsafe fn make_ref(lua: State, index: i32, type_name: &str) -> Value {
             reference,
             pointer,
             used: Instant::now(),
+            generation: crate::bridge::generation(),
         },
     );
     if pointer != 0 {
@@ -486,6 +517,9 @@ unsafe fn push_ref(lua: State, id: &str) -> Result<(), String> {
         .by_id
         .get_mut(id)
         .ok_or_else(|| format!("referencia desconocida: {id}"))?;
+    if entry.generation != crate::bridge::generation() {
+        return Err(stale(entry.generation));
+    }
     entry.used = Instant::now();
     lua.from_reference(entry.reference);
     Ok(())
@@ -504,6 +538,26 @@ mod tests {
         let short = super::truncate(long);
         assert!(short.ends_with("(truncado)"));
         assert_eq!(short.chars().count(), super::MAX_STRING_CHARS + "… (truncado)".chars().count());
+    }
+
+    #[test]
+    fn clear_refs_drops_every_entry() {
+        {
+            let mut store = super::refs().lock().unwrap();
+            store.by_id.insert(
+                "r-test".into(),
+                super::RefEntry {
+                    reference: 1,
+                    pointer: 0,
+                    used: std::time::Instant::now(),
+                    generation: 0,
+                },
+            );
+            store.by_ptr.insert(1, "r-test".into());
+        }
+        super::clear_refs();
+        let store = super::refs().lock().unwrap();
+        assert!(store.by_id.is_empty() && store.by_ptr.is_empty());
     }
 
     #[test]

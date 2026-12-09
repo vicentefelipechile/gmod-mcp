@@ -9,32 +9,37 @@ use axum::Router;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
-use std::sync::{Arc, Mutex, OnceLock};
-use tokio_util::sync::CancellationToken;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-static SHUTDOWN: OnceLock<Mutex<Option<CancellationToken>>> = OnceLock::new();
-static THREAD: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Binds synchronously so configuration errors surface in the server console,
-/// then runs the MCP server on a dedicated thread.
+/// then runs the MCP server on a dedicated thread. Starts at most once per
+/// process: `gmod13_open` runs again on every new Lua state (map change /
+/// reconnect), and the listener must survive those teardowns.
 pub fn start(config: &Config) -> Result<(), String> {
-    let listener = std::net::TcpListener::bind((config.bind.as_str(), config.port))
-        .map_err(|e| format!("no se pudo abrir {}:{}: {e}", config.bind, config.port))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("no se pudo configurar el socket: {e}"))?;
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let fail = |error: String| {
+        RUNNING.store(false, Ordering::SeqCst);
+        Err(error)
+    };
 
-    let cancel = CancellationToken::new();
-    *SHUTDOWN
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    let listener = match std::net::TcpListener::bind((config.bind.as_str(), config.port)) {
+        Ok(listener) => listener,
+        Err(e) => return fail(format!("no se pudo abrir {}:{}: {e}", config.bind, config.port)),
+    };
+    if let Err(e) = listener.set_nonblocking(true) {
+        return fail(format!("no se pudo configurar el socket: {e}"));
+    }
 
     let token = Arc::new(config.token.clone());
     let config_for_router = config.clone();
     let endpoint = format!("http://{}:{}/mcp", config.bind, config.port);
 
-    let handle = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("gmod-mcp".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -60,39 +65,18 @@ pub fn start(config: &Config) -> Result<(), String> {
 
                 let app = router(&config_for_router, token);
 
-                let shutdown = {
-                    let cancel = cancel.clone();
-                    async move { cancel.cancelled().await }
-                };
-
                 eprintln!("[gmod-mcp] escuchando en {endpoint}");
-                if let Err(error) = axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown)
-                    .await
-                {
+                if let Err(error) = axum::serve(listener, app).await {
                     eprintln!("[gmod-mcp] servidor detenido: {error}");
                 }
             });
         })
-        .map_err(|e| format!("no se pudo crear el hilo del servidor: {e}"))?;
-
-    *THREAD
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    Ok(())
-}
-
-pub fn stop() {
-    if let Some(shutdown) = SHUTDOWN.get() {
-        if let Some(cancel) = shutdown
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            cancel.cancel();
-        }
-    }
+        .map_err(|e| format!("no se pudo crear el hilo del servidor: {e}"))
+        .map(|_| ())
+        .map_err(|e| {
+            RUNNING.store(false, Ordering::SeqCst);
+            e
+        })
 }
 
 fn router(config: &Config, token: Arc<String>) -> Router {
