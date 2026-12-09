@@ -99,7 +99,7 @@ Cualquier cliente MCP con Streamable HTTP y cabeceras personalizadas sirve.
 | `lua_inspect`, `lua_call`, `lua_eval`, `lua_release` | Ambos | Inspeccionar, llamar, ejecutar y liberar referencias Lua `$ref`. |
 | `screenshot` | Cliente | Captura JPEG del fotograma (`PostRender`). |
 | `ui_tree`, `ui_click`, `ui_type`, `ui_key` | Cliente | Inspección e interacción VGUI. |
-| `os_mouse_move`, `os_mouse_click`, `os_mouse_drag`, `os_key`, `os_key_down`, `os_key_up`, `os_type`, `os_input_status` | Cliente | Entrada real del SO (enigo): mueven el cursor y el teclado físicos del usuario. Requieren la ventana del juego con foco; si no, la entrada cae en la ventana en primer plano. En Windows, el usuario puede bloquear toda la entrada `os_*` con Alt+F10 físico (overlay con el estado en pantalla); Alt+F10 de nuevo desbloquea. |
+| `os_mouse_move`, `os_mouse_click`, `os_mouse_drag`, `os_key`, `os_key_down`, `os_key_up`, `os_type`, `os_input_status` | Cliente | Entrada real del SO (enigo): mueven el cursor y el teclado físicos del usuario. Requieren la ventana del juego con foco; si no, la entrada cae en la ventana en primer plano. En Windows, el usuario puede bloquear toda la entrada `os_*` con Alt+F10 físico; un overlay siempre visible muestra el estado actual y el atajo, y Alt+F10 de nuevo desbloquea. |
 | `player_input` | Cliente | Botones attack, attack2, use, reload, duck, jump, sprint y walk; duración máxima 10 s. |
 | `movement_start`, `movement_stop`, `look` | Cliente | Movimiento y ángulo de vista. |
 | `client_state` | Cliente | Mapa, salud, posición, arma y cursor. |

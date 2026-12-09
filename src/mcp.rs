@@ -365,7 +365,7 @@ impl GmodMcp {
         os_result(os_run(|e| e.text(&p.text)), json!({ "text": p.text }))
     }
 
-    #[tool(description = "Report whether real OS input is currently blocked by the user. The user toggles the block with the physical Alt+F10 shortcut (Windows only); while blocked, an overlay shows the state and every os_* tool is rejected.")]
+    #[tool(description = "Report whether real OS input is currently blocked by the user. The user toggles the block with the physical Alt+F10 shortcut (Windows only); an always-visible overlay shows the current state and the shortcut, and while blocked every os_* tool is rejected.")]
     async fn os_input_status(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         crate::os_guard::ensure_started();
         Ok(CallToolResult::success(vec![ContentBlock::text(

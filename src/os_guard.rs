@@ -1,8 +1,8 @@
 //! Physical-input panic guard (client, Windows): a low-level keyboard hook
 //! watches for the real Alt+F10 and toggles a block on every OS-level input
-//! tool. While blocked, a click-through fullscreen overlay shows the state
-//! and the shortcut. The user's own devices keep working (that is how they
-//! press Alt+F10 again to unblock); only MCP-injected input is gated.
+//! tool. A click-through overlay always shows the current state and the
+//! shortcut. The user's own devices keep working (that is how they press
+//! Alt+F10 again to unblock); only MCP-injected input is gated.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,7 +34,7 @@ pub fn stop() {
 
 #[cfg(windows)]
 mod imp {
-    use super::flip;
+    use super::{blocked, flip};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -330,6 +330,7 @@ mod imp {
             return;
         }
         HOOK.store(hook as isize, Ordering::SeqCst);
+        set_overlay_visible(true);
 
         let mut msg = RawMsg {
             hwnd: std::ptr::null_mut(),
@@ -381,8 +382,8 @@ mod imp {
             let alt_down = kb.flags & LLKHF_ALTDOWN != 0;
             if physical && alt_down && kb.vk_code == VK_F10 {
                 if matches!(wparam, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                    let now_blocked = flip();
-                    set_overlay_visible(now_blocked);
+                    flip();
+                    set_overlay_visible(true); // repaint with the new state
                 }
                 return 1; // swallow Alt+F10 so the game never sees it
             }
@@ -417,7 +418,7 @@ mod imp {
         let box_w = 560;
         let box_h = 150;
         let left = (full.right - box_w) / 2;
-        let top = (full.bottom - box_h) / 2;
+        let top = 12;
         let uniform = RawRect { left, top, right: left + box_w, bottom: top + box_h };
         let box_brush = CreateSolidBrush(COLOR_BOX);
         FillRect(hdc, &uniform, box_brush);
@@ -434,10 +435,14 @@ mod imp {
 
         let mid = top + box_h / 2;
         let mut title_rect = RawRect { left, top, right: left + box_w, bottom: mid };
-        let title = wide("ENTRADA BLOQUEADA");
+        let title = wide(if blocked() { "ENTRADA BLOQUEADA" } else { "ENTRADA LIBRE" });
         DrawTextW(hdc, title.as_ptr(), title.len() as i32 - 1, &mut title_rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         let mut hint_rect = RawRect { left, top: mid, right: left + box_w, bottom: top + box_h };
-        let hint = wide("Alt+F10 — desbloquear teclado y mouse");
+        let hint = wide(if blocked() {
+            "Alt+F10 — desbloquear teclado y mouse"
+        } else {
+            "Alt+F10 — bloquear teclado y mouse"
+        });
         DrawTextW(hdc, hint.as_ptr(), hint.len() as i32 - 1, &mut hint_rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
         SelectObject(hdc, previous);
