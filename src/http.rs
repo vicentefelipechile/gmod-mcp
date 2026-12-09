@@ -10,14 +10,18 @@ use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_TX: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = OnceLock::new();
+static THREAD: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
 
 /// Binds synchronously so configuration errors surface in the server console,
-/// then runs the MCP server on a dedicated thread. Starts at most once per
-/// process: `gmod13_open` runs again on every new Lua state (map change /
-/// reconnect), and the listener must survive those teardowns.
+/// then runs the MCP server on a dedicated thread. The engine may unload the
+/// module DLL as soon as `gmod13_close` returns, so `stop()` must be called
+/// there: it signals the server and joins the thread before returning.
+/// `gmod13_open` on the next Lua state starts it again.
 pub fn start(config: &Config) -> Result<(), String> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -39,7 +43,13 @@ pub fn start(config: &Config) -> Result<(), String> {
     let config_for_router = config.clone();
     let endpoint = format!("http://{}:{}/mcp", config.bind, config.port);
 
-    std::thread::Builder::new()
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    *SHUTDOWN_TX
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(shutdown_tx);
+
+    let handle = std::thread::Builder::new()
         .name("gmod-mcp".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -50,6 +60,7 @@ pub fn start(config: &Config) -> Result<(), String> {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     eprintln!("[gmod-mcp] no se pudo crear el runtime: {error}");
+                    RUNNING.store(false, Ordering::SeqCst);
                     return;
                 }
             };
@@ -66,17 +77,50 @@ pub fn start(config: &Config) -> Result<(), String> {
                 let app = router(&config_for_router, token);
 
                 eprintln!("[gmod-mcp] escuchando en {endpoint}");
-                if let Err(error) = axum::serve(listener, app).await {
-                    eprintln!("[gmod-mcp] servidor detenido: {error}");
+                use std::future::IntoFuture;
+                let mut serve = Box::pin(axum::serve(listener, app).into_future());
+                tokio::select! {
+                    result = &mut serve => {
+                        if let Err(error) = result {
+                            eprintln!("[gmod-mcp] servidor detenido: {error}");
+                        }
+                    }
+                    _ = shutdown_rx => {}
                 }
             });
+            // Force-exit any lingering connection tasks so the thread (and
+            // therefore the module unload in `gmod13_close`) cannot hang.
+            runtime.shutdown_timeout(Duration::from_secs(1));
+            RUNNING.store(false, Ordering::SeqCst);
         })
         .map_err(|e| format!("no se pudo crear el hilo del servidor: {e}"))
-        .map(|_| ())
         .map_err(|e| {
             RUNNING.store(false, Ordering::SeqCst);
             e
-        })
+        })?;
+
+    *THREAD
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    Ok(())
+}
+
+/// Signals the server to stop and joins its thread. Bounded: the thread
+/// force-exits lingering tasks after at most ~1s. Safe to call when not
+/// running. Must run before the engine unloads this DLL.
+pub fn stop() {
+    if let Some(tx) = SHUTDOWN_TX.get() {
+        if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+    }
+    if let Some(thread) = THREAD.get() {
+        if let Some(handle) = thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+    RUNNING.store(false, Ordering::SeqCst);
 }
 
 fn router(config: &Config, token: Arc<String>) -> Router {
@@ -268,6 +312,25 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("hook Think"), "{text}");
+    }
+
+    #[test]
+    fn start_stop_restart_cycle() {
+        // The engine unloads the DLL after every teardown: stop() must join
+        // the thread and start() must be able to bind again afterwards.
+        let cfg = Config {
+            enabled: true,
+            bind: "127.0.0.1".into(),
+            port: 18765,
+            token: "secret".into(),
+            allowed_hosts: vec!["127.0.0.1".into()],
+        };
+        super::start(&cfg).unwrap();
+        super::start(&cfg).unwrap(); // already running: no-op, no rebind
+        super::stop();
+        super::start(&cfg).unwrap();
+        super::stop();
+        super::stop(); // idempotent
     }
 
     #[test]

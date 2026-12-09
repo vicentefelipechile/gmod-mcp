@@ -75,14 +75,18 @@ unsafe fn export_installer(lua: State) {
     lua.set_top(top);
 }
 
-/// Runs on every Lua state teardown (map change / disconnect). Only the
-/// per-state pieces go away: the HTTP listener is per-process (see
-/// `http::start`) and keeps serving the next state once Think returns.
+/// Runs on every Lua state teardown (map change / disconnect). The engine
+/// may unload this DLL as soon as close returns, so every thread owned by
+/// the module (HTTP server, OS-input guard) is stopped and joined here
+/// before returning; `gmod13_open` starts them again on the next state.
 #[gmod::gmod13_close]
 fn gmod13_close(lua: State) -> i32 {
     unsafe { remove_think(lua) };
     lua::clear_refs();
     bridge::mark_removed();
+    #[cfg(feature = "client")]
+    os_guard::stop();
+    http::stop();
     0
 }
 

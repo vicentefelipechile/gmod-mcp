@@ -24,12 +24,20 @@ pub fn ensure_started() {
     imp::ensure_started();
 }
 
+/// Unhooks the keyboard hook, quits the message loop and joins the guard
+/// thread. Required before the engine unloads this DLL. No-op off Windows
+/// or when never started.
+pub fn stop() {
+    #[cfg(windows)]
+    imp::stop();
+}
+
 #[cfg(windows)]
 mod imp {
     use super::flip;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::Once;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     type HWND = *mut c_void;
     type HDC = *mut c_void;
@@ -44,6 +52,7 @@ mod imp {
     const WM_SYSKEYUP: usize = 0x0105;
     const WM_PAINT: u32 = 0x000F;
     const WM_DESTROY: u32 = 0x0002;
+    const WM_QUIT: u32 = 0x0012;
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
@@ -64,7 +73,9 @@ mod imp {
     const COLOR_BOX: u32 = 0x001C_1C1C;
     const COLOR_TEXT: u32 = 0x00FF_FFFF;
 
-    static STARTED: Once = Once::new();
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static THREAD: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
     static OVERLAY: AtomicIsize = AtomicIsize::new(0);
     static HOOK: AtomicIsize = AtomicIsize::new(0);
 
@@ -132,6 +143,7 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetCurrentThreadId() -> u32;
     }
 
     #[link(name = "user32")]
@@ -177,6 +189,10 @@ mod imp {
             thread_id: u32,
         ) -> *mut c_void;
         fn CallNextHookEx(hook: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
+        fn UnhookWindowsHookEx(hook: *mut c_void) -> i32;
+        fn PostThreadMessageW(thread_id: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn DestroyWindow(hwnd: HWND) -> i32;
+        fn UnregisterClassW(class_name: *const u16, instance: *mut c_void) -> i32;
         fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rect: *mut RawRect, format: u32) -> i32;
         fn SetTextColor(hdc: HDC, color: u32) -> u32;
         fn SetBkMode(hdc: HDC, mode: i32) -> i32;
@@ -214,15 +230,56 @@ mod imp {
     }
 
     pub fn ensure_started() {
-        STARTED.call_once(|| {
-            std::thread::Builder::new()
-                .name("gmod-mcp-guard".into())
-                .spawn(|| unsafe { thread_main() })
-                .ok();
-        });
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        THREAD_ID.store(0, Ordering::SeqCst);
+        match std::thread::Builder::new()
+            .name("gmod-mcp-guard".into())
+            .spawn(|| unsafe { thread_main() })
+        {
+            Ok(handle) => {
+                *THREAD
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            }
+            Err(_) => RUNNING.store(false, Ordering::SeqCst),
+        }
+    }
+
+    pub fn stop() {
+        let Some(handle) = THREAD.get().and_then(|thread| {
+            thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+        }) else {
+            RUNNING.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        let hook = HOOK.swap(0, Ordering::SeqCst) as *mut c_void;
+        if !hook.is_null() {
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
+        if !handle.is_finished() {
+            // The thread publishes its ID as its first action; wait briefly
+            // for it so WM_QUIT never goes to a stale/recycled thread ID.
+            let mut thread_id = THREAD_ID.load(Ordering::SeqCst);
+            let mut waited_ms = 0;
+            while thread_id == 0 && waited_ms < 2000 && !handle.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                thread_id = THREAD_ID.load(Ordering::SeqCst);
+                waited_ms += 1;
+            }
+            if thread_id != 0 {
+                unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
+            }
+        }
+        let _ = handle.join();
+        RUNNING.store(false, Ordering::SeqCst);
     }
 
     unsafe fn thread_main() {
+        THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("GmodMcpGuardOverlay");
         let class = RawWndClass {
@@ -257,6 +314,7 @@ mod imp {
         );
         if hwnd.is_null() {
             eprintln!("[gmod-mcp] guard: no se pudo crear la ventana overlay");
+            RUNNING.store(false, Ordering::SeqCst);
             return;
         }
         OVERLAY.store(hwnd as isize, Ordering::SeqCst);
@@ -265,6 +323,10 @@ mod imp {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), instance, 0);
         if hook.is_null() {
             eprintln!("[gmod-mcp] guard: no se pudo instalar el hook de teclado");
+            DestroyWindow(hwnd);
+            OVERLAY.store(0, Ordering::SeqCst);
+            UnregisterClassW(class_name.as_ptr(), instance);
+            RUNNING.store(false, Ordering::SeqCst);
             return;
         }
         HOOK.store(hook as isize, Ordering::SeqCst);
@@ -285,6 +347,14 @@ mod imp {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        let hwnd = OVERLAY.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() {
+            DestroyWindow(hwnd);
+            OVERLAY.store(0, Ordering::SeqCst);
+        }
+        UnregisterClassW(class_name.as_ptr(), instance);
+        RUNNING.store(false, Ordering::SeqCst);
     }
 
     unsafe fn set_overlay_visible(visible: bool) {
@@ -379,6 +449,12 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::flip;
+
+    #[test]
+    fn stop_without_start_is_a_noop() {
+        super::stop();
+        super::stop();
+    }
 
     #[test]
     fn flip_toggles_the_block() {
