@@ -1,6 +1,6 @@
 [package]
 name = "gmod-mcp"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "MCP server embedded in Garry's Mod that exposes the Lua state to AI agents"
 license = "MIT"

@@ -25,6 +25,12 @@ jobs:
           - os: ubuntu-latest
             args: "-Linux -Client"
             artifact: client-linux64
+          - os: ubuntu-latest
+            args: "-Linux -HostProcess"
+            artifact: host-linux64
+          - os: windows-latest
+            args: "-HostProcess"
+            artifact: host-win64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
